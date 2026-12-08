@@ -67,8 +67,10 @@ buffer display trigger the check, so editing a config or running
 `mise install` elsewhere updates open buffers without a reload.
 
 - `mise-refresh` re-resolves every `mise-mode` buffer.
-- `mise-trust` trusts the current directory's config; an untrusted config
-  shows as `mise[untrusted]` in the mode line.
+- An untrusted config shows as `mise[untrusted]` in the mode line. Once per
+  directory, when one of its buffers is selected and Emacs is idle, focused
+  and not reading input, mise.el asks whether to trust it
+  (`mise-ask-to-trust`). `mise-trust` trusts it at any time.
 - `mise-environment-changed-hook` runs in a buffer whose environment changed,
   for example to restart a language server.
 

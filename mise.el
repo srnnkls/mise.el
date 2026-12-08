@@ -86,6 +86,13 @@ answers, so processes the buffer starts right away see its tools.
 After the timeout the environment arrives asynchronously."
   :type 'number)
 
+(defcustom mise-ask-to-trust t
+  "Whether to offer trusting an untrusted config.
+The question comes once per directory and session, when a buffer of
+the directory is selected and Emacs is idle, focused and not reading
+input.  Without it, `mise-trust' trusts the config."
+  :type 'boolean)
+
 (defcustom mise-environment-changed-hook nil
   "Hook run in a buffer after a refresh changed its mise environment."
   :type 'hook)
@@ -111,7 +118,10 @@ After the timeout the environment arrives asynchronously."
              :documentation "Directory to the processes resolving it.")
   (watches (make-hash-table :test #'equal)
            :documentation "Watched file to its notification descriptor.")
-  (timer nil :documentation "Pending check timer."))
+  (timer nil :documentation "Pending check timer.")
+  (trust-asked (make-hash-table :test #'equal)
+               :documentation "Directories whose trust was already offered.")
+  (trust-timer nil :documentation "Idle timer offering trust."))
 
 (defvar mise-mode)
 
@@ -164,8 +174,9 @@ One of `resolving', `none', `global', `local', `untrusted' or `error'.")
   (remove-hook 'window-buffer-change-functions #'mise--schedule-check)
   (dolist (command mise-auto-propagate-commands)
     (advice-remove command #'mise-propagate-env))
-  (when (timerp (mise--session-timer session))
-    (cancel-timer (mise--session-timer session)))
+  (dolist (timer (list (mise--session-timer session) (mise--session-trust-timer session)))
+    (when (timerp timer)
+      (cancel-timer timer)))
   (maphash (lambda (_directory processes) (mapc #'delete-process processes))
            (mise--session-resolving session))
   (maphash (lambda (_file descriptor) (file-notify-rm-watch descriptor))
@@ -281,12 +292,14 @@ Return the processes doing it."
       (mise--report-failure previous environment)
       (dolist (buffer (mise--buffers-in directory))
         (mise--apply session buffer environment))
+      (mise--consider-trust-offer session)
       (when (mise-environment-modified-since-p stamp started)
         (mise--refresh session directory)))))
 
 (defun mise--report-failure (previous environment)
   "Warn when ENVIRONMENT failed and PREVIOUS did not fail the same way."
   (when-let* ((failure (mise-environment-failure environment))
+              ((not (and mise-ask-to-trust (eq (car failure) 'mise-untrusted))))
               ((not (equal failure (and previous (mise-environment-failure previous))))))
     (display-warning
      'mise
@@ -384,7 +397,51 @@ Return the processes resolving it."
                                 environment
                                 (mise--stamp (mise-environment-watched environment))))
                        (mise--refresh session directory))))
-                 in-use)))))
+                 in-use)
+        (mise--consider-trust-offer session)))))
+
+
+;;; Offering trust
+
+(defun mise--trust-candidate (session)
+  "Return the directory of the selected buffer when trust should be offered.
+That is when SESSION resolved it as untrusted and has not offered it."
+  (when-let* ((directory (buffer-local-value 'mise--directory
+                                             (window-buffer (selected-window))))
+              (environment (gethash directory (mise--session-environments session)))
+              ((eq (car (mise-environment-failure environment)) 'mise-untrusted))
+              ((not (gethash directory (mise--session-trust-asked session)))))
+    directory))
+
+(defun mise--may-ask-p ()
+  "Return non-nil when a question would not interrupt the user."
+  (not (or noninteractive
+           executing-kbd-macro
+           (input-pending-p)
+           (active-minibuffer-window)
+           (not (frame-focus-state)))))
+
+(defun mise--consider-trust-offer (session)
+  "Arm an idle offer of trust when the selected buffer of SESSION needs one."
+  (when (and mise-ask-to-trust
+             (not (timerp (mise--session-trust-timer session)))
+             (mise--trust-candidate session))
+    (setf (mise--session-trust-timer session)
+          (run-with-idle-timer 0.5 nil #'mise--offer-trust session))))
+
+(defun mise--offer-trust (session)
+  "Ask whether to trust the selected buffer's directory in SESSION.
+When asking would interrupt, try again once Emacs is next idle."
+  (setf (mise--session-trust-timer session) nil)
+  (when-let* (((eq session mise--session))
+              (directory (mise--trust-candidate session)))
+    (if (not (mise--may-ask-p))
+        (mise--consider-trust-offer session)
+      (puthash directory t (mise--session-trust-asked session))
+      (when (with-local-quit
+              (y-or-n-p (format "Mise: trust the config of %s? "
+                                (abbreviate-file-name directory))))
+        (mise-trust directory)))))
 
 
 ;;; Commands
