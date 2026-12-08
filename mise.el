@@ -1,15 +1,15 @@
-;;; mise.el --- Support for `mise' cli -*- lexical-binding: t -*-
+;;; mise.el --- Per-buffer environments from mise  -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2024-2025 Eki Zhang
+;; Copyright (C) 2024-2026 Eki Zhang, Sören Nikolaus
 
 ;; Author: Eki Zhang <liuyinz95@gmail.com>
-;; Maintainer: Eki Zhang <liuyinz95@gmail.com>
-;; Version: 0.3.1
+;; Maintainer: Sören Nikolaus <soeren@code17.io>
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "29.1") (inheritenv "0.2"))
 ;; Keywords: tools, processes
-;; Homepage: https://github.com/eki3z/mise.el
+;; URL: https://github.com/srnnkls/mise.el
 
-;; This file is not a part of GNU Emacs.
+;; This file is not part of GNU Emacs.
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -24,409 +24,446 @@
 ;; You should have received a copy of the GNU General Public License
 ;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-;; This file is not a part of GNU Emacs.
-
 ;;; Commentary:
 
-;; Use mise (https://mise.jdx.dev/) to set environment variables on a
-;; per-buffer basis.  This means that when you work across multiple
-;; projects which have `.envrc` files, all processes launched from the
-;; buffers "in" those projects will be executed with the environment
-;; variables specified in those files.  This allows different versions
-;; of linters and other tools to be installed in each project if
-;; desired.
-
-;; Enable `global-mise-mode' late in your startup files.  For
-;; interaction with this functionality, see `mise-', and the
-;; commands `mise-reload'.
+;; `mise-mode' gives a buffer the environment mise
+;; (https://mise.jdx.dev/) exports for its directory, so processes
+;; started from the buffer see the project's tools and variables.
+;; Enable it everywhere with `global-mise-mode'.
+;;
+;; Environments stay current on their own.  A directory is resolved
+;; again when one of the files `mise hook-env' watches changes: the
+;; loaded configs, the trusted configs, and the data directory mise
+;; touches after every install.  File notifications, focus changes and
+;; buffer display trigger the check; `mise-refresh' forces it.
 
 ;;; Code:
 
-(require 'subr-x)
-(require 'json)
-
+(require 'cl-lib)
+(require 'filenotify)
 (require 'inheritenv)
+(require 'mise-cli)
+(require 'mise-environment)
+
+(declare-function eshell-set-path "esh-util" (path))
 
 (defgroup mise nil
   "Apply per-buffer environment variables using the mise tool."
   :group 'processes)
 
 (defcustom mise-executable "mise"
-  "The mise executable used by default."
-  :type 'string
-  :group 'mise)
+  "The mise executable."
+  :type 'string)
 
 (defcustom mise-update-on-eshell-directory-change t
-  "Whether mise will update environment when changing directory in eshell."
-  :type 'boolean
-  :group 'mise)
+  "Whether eshell buffers follow mise environments across directory changes."
+  :type 'boolean)
 
-(defcustom mise-exclude-predicate
-  #'mise-default-exclude
-  "Predicate to decide which buffer should be excluded from `global-mise-mode'.
-This function is called with no argument and should return non-nil
-if the current buffer should not obey `global-mise-mode.'"
-  :type '(choice
-          (const :tag "Default" mise-default-exclude)
-          function)
-  :group 'mise)
-
-(defcustom mise-trust 'ask
-  "Whether to trust detected mise config."
-  :type '(choice
-          (const :tag "Trust all" t)
-          (const :tag "Don't trust" nil)
-          (const :tag "Ask before trust" ask))
-  :group 'mise)
+(defcustom mise-exclude-predicate #'mise-default-exclude
+  "Predicate deciding which buffers `global-mise-mode' leaves alone.
+It is called without arguments in the buffer and returns non-nil to
+exclude it."
+  :type '(choice (const :tag "Default" mise-default-exclude) function))
 
 (defcustom mise-auto-propagate-commands
   '(shell-command-to-string async-shell-command org-babel-eval)
-  "A list of commands which run after propagating env in temp buffer."
-  :type '(repeat function)
-  :group 'mise)
+  "Commands that run with the buffer's mise environment in temp buffers."
+  :type '(repeat function))
 
 (defcustom mise-lighter '(:eval (mise--lighter))
-  "The mode line lighter for `mise-mode'.
-You can set this to nil to disable the lighter."
+  "The mode line lighter for `mise-mode'; nil disables it."
   :type 'sexp)
 (put 'mise-lighter 'risky-local-variable t)
 
-(defcustom mise-debug nil
-  "Whether or not to output debug messages while in operation.
-Messages are written into the *mise-debug* buffer."
-  :type 'boolean
-  :group 'mise)
+(defcustom mise-check-delay 0.3
+  "Seconds to wait after a change before checking environments."
+  :type 'number)
 
-
-;;; Variables
+(defcustom mise-resolve-timeout 5
+  "Seconds `mise-mode' waits for the first environment of a directory.
+Enabling `mise-mode' in a directory not resolved yet blocks until mise
+answers, so processes the buffer starts right away see its tools.
+After the timeout the environment arrives asynchronously."
+  :type 'number)
 
-(defvar mise--cache (make-hash-table :test 'equal :size 10)
-  "Known mise env directories and their mise results.
-The values are as produced by `mise--export'.")
-
-(defvar-local mise--init-env nil
-  "Default env info of current buffer before mise enabled.")
-
-(defvar-local mise-mode nil)
-
-(defvar-local mise--status 'none
-  "Symbol indicating state of the current buffer's mise.
-One of \\='(error none global local)")
+(defcustom mise-environment-changed-hook nil
+  "Hook run in a buffer after a refresh changed its mise environment."
+  :type 'hook)
 
 (defvar mise-exclude-regexps
   '("\\`\\s-\\*.*" "\\`\\*\\(Messages\\|Completions\\)\\*\\'")
-  "List of regexps which buffer name matched excluded from `global-mise-mode'.")
+  "Regexps matching names of buffers `global-mise-mode' leaves alone.")
 
 (defvar mise-exclude-modes nil
-  "List of major modes excluded from `global-mise-mode'.")
+  "Major modes `global-mise-mode' leaves alone.")
 
-
 
-;;; Debug
+;;; Runtime state
 
-(defun mise--debug (msg &rest args)
-  "A version of `message' which does nothing if `mise-debug' is nil.
-MSG and ARGS are as for that function."
-  (when mise-debug
-    (with-current-buffer (get-buffer-create " *mise-debug*")
-      (unless (derived-mode-p 'special-mode)
-        (special-mode))
-      (when mise-mode (mise-mode -1))
-      (goto-char (point-max))
-      (let ((inhibit-read-only t))
-        (insert (apply #'format msg args))
-        (newline)))))
+(cl-defstruct (mise--session
+               (:constructor mise--session-create)
+               (:copier nil))
+  "Runtime state shared by all `mise-mode' buffers."
+  (directories nil :read-only t :documentation "The `mise-directories'.")
+  (environments (make-hash-table :test #'equal)
+                :documentation "Directory to its `mise-environment'.")
+  (resolving (make-hash-table :test #'equal)
+             :documentation "Directory to the processes resolving it.")
+  (watches (make-hash-table :test #'equal)
+           :documentation "Watched file to its notification descriptor.")
+  (timer nil :documentation "Pending check timer."))
 
-;;; Functions
+(defvar mise-mode)
 
-(defun mise--message (&rest args)
-  "Display a message for `mise' operation.
-ARGS is as same as `message'."
-  (message (concat "Mise: " (apply #'format args))))
+(defvar mise--session nil
+  "The `mise--session' of the running `mise-mode' buffers, or nil.")
+
+(defvar-local mise--directory nil
+  "Directory whose mise environment the buffer has.")
+
+(defvar-local mise--base nil
+  "The (PROCESS-ENVIRONMENT . EXEC-PATH) of the buffer before `mise-mode'.")
+
+(defvar-local mise--status nil
+  "How the buffer's environment is configured.
+One of `resolving', `none', `global', `local', `untrusted' or `error'.")
+
+
+;;; Mode line
 
 (defun mise--lighter ()
-  "Return a colorized version of `mise--status' for use in the mode line."
+  "Return the mode line construct for `mise--status'."
   (let ((face (pcase mise--status
-                ('none 'default)
-                ((or 'error 'untrust) 'error)
+                ((or 'error 'untrusted) 'error)
+                ('local 'warning)
                 ('global 'success)
-                ('local 'warning))))
-    `(" mise[" (:propertize ,(symbol-name mise--status) face ,face) "]")))
+                (_ 'default))))
+    `(" mise[" (:propertize ,(symbol-name (or mise--status 'none)) face ,face) "]")))
 
-(defun mise--call (destination &rest args)
-  "Call mise executable in global process environment.
-DESTINATION says what to do with standard output, ARGS are strings passed as
-command arguments to `mise'"
-  (let ((exec-path (default-value 'exec-path))
-        (process-environment (default-value 'process-environment)))
-    (apply #'call-process mise-executable nil destination nil args)))
 
-(defun mise--ensure ()
-  "Return non-nil if `mise-mode' is prepared for current buffer."
-  (let ((exec-path (default-value 'exec-path))
-        (process-environment (default-value 'process-environment)))
-    (catch 'unsure
-      (unless (file-exists-p default-directory)
-        (mise--message "parent directory %S doesn't exist, mise-mode failed" default-directory)
-        (throw 'unsure nil))
-      (unless (executable-find mise-executable)
-        (mise--message "can not find executable of mise!")
-        (throw 'unsure nil))
-      (let ((output1 (with-output-to-string
-                       (mise--call standard-output "settings" "get" "experimental")))
-            (output2 (with-output-to-string
-                       (mise--call standard-output "trust" "--show"))))
-        ;; set experimental to true
-        (unless (string-match-p "true" output1)
-          (if (eq 0 (mise--call nil "settings" "set" "experimental" "true"))
-              (mise--message "set experimental to true in global config")
-            (mise--message "set experimental to true failed")
-            (setq mise--status 'error)
-            (throw 'unsure nil)))
-        ;; trust detected config
-        (when (string-match-p "untrusted$" output2)
-          (let* ((dir (car (string-split output2 ":")))
-                 (trust-p (or (eq mise-trust t)
-                              (and (eq mise-trust 'ask)
-                                   (eq (yes-or-no-p (format "Mise: trust dir %s? " dir)) t)))))
-            (if (and trust-p (eq 0 (mise--call nil "trust" "--all")))
-                (mise--message "trust detected config.")
-              (and trust-p (mise--message "trust detected config failed"))
-              (setq-local mise--status 'untrust)
-              (throw 'unsure nil))))
-        t))))
+;;; Session lifecycle
 
-(defun mise--detect-configs ()
-  "Return a list of configs file path for mise in current directory."
-  (when-let* ((output (with-output-to-string
-                        (mise--call standard-output "config" "ls" "--json")))
-              (json-object-type 'hash-table))
-    (unless (string-prefix-p "[" (string-trim output))
-      (with-temp-buffer
-        (insert output)
-        (goto-char (point-max))
-        (when (re-search-backward "^\\[" nil t)
-          (forward-line 0)  ; ensure at BOL
-          (setq output (buffer-substring-no-properties (point) (point-max))))))
-    (mapcar (lambda (s)
-              (expand-file-name (gethash "path" s)))
-            (json-read-from-string output))))
+(defun mise--session-start ()
+  "Return the running session, starting one when there is none."
+  (or mise--session
+      (prog1 (setq mise--session
+                   (mise--session-create
+                    :directories (mise-environment-directories
+                                  (default-value 'process-environment)
+                                  (expand-file-name "~"))))
+        (add-function :after after-focus-change-function #'mise--schedule-check)
+        (add-hook 'window-buffer-change-functions #'mise--schedule-check)
+        (dolist (command mise-auto-propagate-commands)
+          (advice-add command :around #'mise-propagate-env)))))
 
-(defun mise--detect-dir ()
-  "Return the mise closest config located directory for the current buffer."
-  (when-let* ((configs (mise--detect-configs)))
-    (directory-file-name (file-name-directory (car configs)))))
-
-(defun mise--cache-key (env-dir)
-  "Get a hash key for the result of invoking mise in ENV-DIR.
-Generate new key when mise configs files modified."
-  (let* ((configs (mise--detect-configs))
-         (mdtime (mapcar
-                  (lambda (c)
-                    (number-to-string
-                     (time-convert (file-attribute-modification-time
-                                    (file-attributes (file-truename c)))
-                                   'integer)))
-                  configs)))
-    (concat env-dir "\0" (md5 (string-join (append configs mdtime))))))
-
-(defun mise--merged-env (pairs)
-  "Make a `process-environment' value that merges PROCESS-ENV with PAIRS.
-PAIRS is an alist obtained from mise's output.
-Values from PROCESS-ENV will be included, but their values will
-be masked by Emacs' handling of `process-environment' if they
-also appear in PAIRS."
-  (append (mapcar (pcase-lambda (`(,key . ,val))
-                    (concat key (and val (concat "=" val))))
-                  pairs)
-          (plist-get mise--init-env :env)))
-
-(defun mise--update (&optional buffer)
-  "Update the BUFFER or current buffer's environment if it is managed by mise.
-All mise-managed buffers with this env will have their
-environments updated."
-  (with-current-buffer (or buffer (current-buffer))
-    (let* ((env-dir (mise--detect-dir))
-           (old-status mise--status)
-           (debug-notify (propertize " new!" 'face 'warning))
-           cache-key cache-value)
-      (unless mise--init-env
-        (setq-local mise--init-env `(:env ,process-environment
-                                     :path ,exec-path)))
-      (if (null env-dir)
-          (progn
-            (setq-local mise--status 'none)
-            (mise--clear))
-        (if (length= (mise--detect-configs) 1)
-            (setq-local mise--status 'global)
-          (setq-local mise--status 'local))
-        (setq cache-key (mise--cache-key env-dir))
-        (setq cache-value (gethash cache-key mise--cache))
-        (setq-local process-environment
-                    (mise--merged-env
-                     (or cache-value
-                         (let ((new-val (mise--export env-dir)))
-                           (mapc
-                            (lambda (k)
-                              (when (string-prefix-p (concat env-dir "\0") k)
-                                (remhash k mise--cache)))
-                            (hash-table-keys mise--cache))
-                           (puthash cache-key new-val mise--cache)
-                           new-val))))
-        (let ((path (getenv "PATH")))
-          (setq-local exec-path (mapcar #'directory-file-name
-                                        (remove nil (parse-colon-path path))))
-          (when (derived-mode-p 'eshell-mode)
-            (if (fboundp 'eshell-set-path)
-                (eshell-set-path path)
-              (setq-local eshell-path-env path)))))
-      (mise--debug "%-12s: <%s>\n%-12s: %s\n%-12s: %s\n%-12s: %s\n%-12s: %s\n"
-                   "buffer" (propertize (buffer-name) 'face 'error)
-                   "call-func" "mise--update"
-                   "mise-status" (if (eq old-status mise--status)
-                                     (symbol-name mise--status)
-                                   (concat (symbol-name old-status)
-                                           " => "
-                                           (symbol-name mise--status)
-                                           debug-notify))
-                   "cache-key" (or (and (null cache-key) "call mise--clear already")
-                                   (and cache-value cache-key)
-                                   (concat cache-key debug-notify))
-                   "cache-value" (or (and (null cache-value) "call mise--export already")
-                                     (with-temp-buffer
-                                       (insert (json-encode-alist cache-value))
-                                       (json-pretty-print-buffer)
-                                       (buffer-string)))))))
-
-(defun mise--export (env-dir)
-  "Export the env vars for ENV-DIR using mise.
-Return value is either \\='none, \\='error, \\='global, \\='local or an alist of
-environment variable names and values."
-  (let ((stderr-file (make-temp-file "mise-err"))
-        result)
-    (unwind-protect
-        (let ((default-directory env-dir))
-          (with-temp-buffer
-            (let ((exit-code (mise--call (list t stderr-file) "env" "--json")))
-              (mise--debug
-               "%-12s: <%s>\n%-12s: %s\n%-12s: %s\n%-12s: %s\n%-12s: %s\n%-12s: %s\n"
-               "path" (propertize env-dir 'face 'success)
-               "call-func" "mise--export"
-               "run-cmd" "mise env --json"
-               "exit-code" (number-to-string exit-code)
-               "stderr" (with-temp-buffer
-                          (insert-file-contents stderr-file)
-                          (buffer-string))
-               "stdout" (buffer-string))
-              (if (eq 0 exit-code)
-                  (if (zerop (buffer-size))
-                      (setq mise--status 'none)
-                    (goto-char (point-min))
-                    (setq result (let ((json-key-type 'string))
-                                   (json-read-object))))
-                (mise--message "failed in %s" env-dir)
-                (setq mise--status 'error)))))
-      (delete-file stderr-file))
-    result))
-
-(defun mise--clear (&optional buf)
-  "Remove any effects of `mise-mode' for BUF.
-If BUF is nil, use current buffer instead."
-  (with-current-buffer (or buf (current-buffer))
-    (setq-local process-environment (plist-get mise--init-env :env))
-    (setq-local exec-path (plist-get mise--init-env :path))
-    (when (derived-mode-p 'eshell-mode)
-      (if (fboundp 'eshell-set-path)
-          (eshell-set-path (butlast exec-path))
-        (kill-local-variable 'eshell-path-env)))))
+(defun mise--session-stop (session)
+  "Release everything SESSION owns and forget it."
+  (when (eq session mise--session)
+    (setq mise--session nil))
+  (remove-function after-focus-change-function #'mise--schedule-check)
+  (remove-hook 'window-buffer-change-functions #'mise--schedule-check)
+  (dolist (command mise-auto-propagate-commands)
+    (advice-remove command #'mise-propagate-env))
+  (when (timerp (mise--session-timer session))
+    (cancel-timer (mise--session-timer session)))
+  (maphash (lambda (_directory processes) (mapc #'delete-process processes))
+           (mise--session-resolving session))
+  (maphash (lambda (_file descriptor) (file-notify-rm-watch descriptor))
+           (mise--session-watches session))
+  (clrhash (mise--session-watches session)))
 
 (defun mise--managed-buffers ()
-  "Return a list of all live buffers in which `mise-mode' is enabled."
-  (seq-filter (lambda (b)
-                (and (buffer-live-p b)
-                     (buffer-local-value 'mise-mode b)))
+  "Return the live buffers with `mise-mode' enabled."
+  (seq-filter (lambda (buffer) (buffer-local-value 'mise-mode buffer))
               (buffer-list)))
 
-(defun mise-default-exclude ()
-  "Return non-nil if current buffer should not obey `global-mise-mode'."
-  (or (memq major-mode mise-exclude-modes)
-      (when-let* ((lst mise-exclude-regexps))
-        (string-match-p (string-join (mapcar (lambda (l) (concat "\\(?:" l "\\)")) lst) "\\|")
-                        (buffer-name)))))
+(defun mise--buffers-in (directory)
+  "Return the `mise-mode' buffers that have DIRECTORY's environment."
+  (seq-filter (lambda (buffer)
+                (equal (buffer-local-value 'mise--directory buffer) directory))
+              (mise--managed-buffers)))
 
-
-;;; Propagate local environment to commands that use temp buffers
+(defun mise--buffer-directory (buffer)
+  "Return the directory whose environment BUFFER should have, or nil."
+  (let ((directory (buffer-local-value 'default-directory buffer)))
+    (when (and directory
+               (not (file-remote-p directory))
+               (file-directory-p directory))
+      (directory-file-name (expand-file-name directory)))))
+
+
+;;; Filesystem observation
+
+(defun mise--stamp (files)
+  "Return the modification times of FILES, nil for missing ones."
+  (mapcar (lambda (file)
+            (when-let* ((attributes (file-attributes (file-truename file))))
+              (file-attribute-modification-time attributes)))
+          files))
+
+(defun mise--sync-watches (session)
+  "Watch exactly the files SESSION's environments depend on."
+  (let ((wanted (make-hash-table :test #'equal))
+        (watches (mise--session-watches session)))
+    (maphash (lambda (_directory environment)
+               (dolist (file (mise-environment-watched environment))
+                 (puthash file t wanted)))
+             (mise--session-environments session))
+    (maphash (lambda (file descriptor)
+               (unless (gethash file wanted)
+                 (file-notify-rm-watch descriptor)
+                 (remhash file watches)))
+             watches)
+    (maphash (lambda (file _)
+               (unless (or (gethash file watches) (not (file-exists-p file)))
+                 (puthash file
+                          (file-notify-add-watch
+                           file '(change attribute-change)
+                           (lambda (event) (mise--file-changed session file event)))
+                          watches)))
+             wanted)))
+
+(defun mise--file-changed (session file event)
+  "Schedule a check of SESSION after EVENT on watched FILE."
+  (when (eq (nth 1 event) 'stopped)
+    (remhash file (mise--session-watches session)))
+  (mise--schedule-check))
+
+
+;;; Resolution
+
+(defun mise--join (count callback)
+  "Return a function collecting COUNT calls with KEY and RESULT.
+Once all arrived, CALLBACK receives the alist of KEY to RESULT."
+  (let ((results nil))
+    (lambda (key result)
+      (push (cons key result) results)
+      (when (= (length results) count)
+        (funcall callback results)))))
+
+(defun mise--resolve (session directory)
+  "Start resolving DIRECTORY's environment for SESSION.
+Return the processes doing it."
+  (let* ((started (current-time))
+         (join (mise--join 2 (lambda (results)
+                               (mise--resolved session directory started results))))
+         (processes
+          (list (mise-cli-start mise-executable directory '("env" "--json")
+                                #'mise-environment-parse-variables
+                                (apply-partially join 'variables))
+                (mise-cli-start mise-executable directory '("config" "ls" "--json")
+                                #'mise-environment-parse-configs
+                                (apply-partially join 'configs)))))
+    (puthash directory processes (mise--session-resolving session))
+    processes))
+
+(defun mise--resolved (session directory started results)
+  "Install RESULTS of resolving DIRECTORY for SESSION, begun at STARTED."
+  (when (eq session mise--session)
+    (remhash directory (mise--session-resolving session))
+    (let* ((environments (mise--session-environments session))
+           (previous (gethash directory environments))
+           (configs (pcase (alist-get 'configs results)
+                      (`(ok . ,configs) configs)
+                      (_ (and previous (mise-environment-configs previous)))))
+           (watched (mise-environment-watched-files configs (mise--session-directories session)))
+           (stamp (mise--stamp watched))
+           (environment
+            (pcase (alist-get 'variables results)
+              (`(ok . ,variables)
+               (mise-environment-create directory variables configs watched stamp))
+              (`(error . ,condition)
+               (mise-environment-fail
+                (or previous (mise-environment-create directory nil configs nil nil))
+                condition watched stamp)))))
+      (puthash directory environment environments)
+      (mise--sync-watches session)
+      (mise--report-failure previous environment)
+      (dolist (buffer (mise--buffers-in directory))
+        (mise--apply session buffer environment))
+      (when (mise-environment-modified-since-p stamp started)
+        (mise--refresh session directory)))))
+
+(defun mise--report-failure (previous environment)
+  "Warn when ENVIRONMENT failed and PREVIOUS did not fail the same way."
+  (when-let* ((failure (mise-environment-failure environment))
+              ((not (equal failure (and previous (mise-environment-failure previous))))))
+    (display-warning
+     'mise
+     (format "%s: %s" (mise-environment-directory environment)
+             (if (eq (car failure) 'mise-untrusted)
+                 "config not trusted, run `mise-trust'"
+               (error-message-string failure))))))
+
+(defun mise--refresh (session directory)
+  "Re-resolve DIRECTORY for SESSION unless already under way.
+Return the processes resolving it."
+  (or (gethash directory (mise--session-resolving session))
+      (mise--resolve session directory)))
+
+
+;;; Buffers
+
+(defun mise--set-eshell-path ()
+  "Point eshell's path at the current buffer's variable `exec-path'."
+  (when (derived-mode-p 'eshell-mode)
+    (eshell-set-path (string-join (butlast exec-path) path-separator))))
+
+(defun mise--apply (session buffer environment)
+  "Give BUFFER the variables of ENVIRONMENT resolved in SESSION."
+  (with-current-buffer buffer
+    (let* ((variables (mise-environment-process-environment
+                       environment (car mise--base)))
+           (changed (and (not (eq mise--status 'resolving))
+                         (not (equal variables process-environment)))))
+      (setq-local process-environment variables)
+      (setq-local exec-path (mise-environment-exec-path variables exec-directory))
+      (setq-local mise--status
+                  (mise-environment-scope environment (mise--session-directories session)))
+      (mise--set-eshell-path)
+      (when changed
+        (run-hooks 'mise-environment-changed-hook)))))
+
+(defun mise--attach (session buffer directory)
+  "Give BUFFER the environment of DIRECTORY in SESSION."
+  (with-current-buffer buffer
+    (setq-local mise--directory directory))
+  (if-let* ((environment (gethash directory (mise--session-environments session))))
+      (mise--apply session buffer environment)
+    (with-current-buffer buffer
+      (setq-local mise--status 'resolving))
+    (mise-cli-wait (mise--refresh session directory) mise-resolve-timeout)))
+
+(defun mise--restore (buffer)
+  "Give BUFFER back the environment it had before `mise-mode'."
+  (with-current-buffer buffer
+    (when mise--base
+      (setq-local process-environment (car mise--base))
+      (setq-local exec-path (cdr mise--base))
+      (mise--set-eshell-path))
+    (kill-local-variable 'mise--base)
+    (kill-local-variable 'mise--directory)
+    (kill-local-variable 'mise--status)))
+
+
+;;; Checking
+
+(defun mise--schedule-check (&rest _)
+  "Check environments once changes settle for `mise-check-delay'."
+  (when-let* ((session mise--session))
+    (when (timerp (mise--session-timer session))
+      (cancel-timer (mise--session-timer session)))
+    (setf (mise--session-timer session)
+          (run-with-timer mise-check-delay nil #'mise--check session))))
+
+(defun mise--check (session)
+  "Bring every `mise-mode' buffer of SESSION up to date."
+  (setf (mise--session-timer session) nil)
+  (when (eq session mise--session)
+    (let ((environments (mise--session-environments session))
+          (in-use (make-hash-table :test #'equal)))
+      (dolist (buffer (mise--managed-buffers))
+        (when-let* ((directory (mise--buffer-directory buffer)))
+          (puthash directory t in-use)
+          (unless (equal directory (buffer-local-value 'mise--directory buffer))
+            (with-current-buffer buffer
+              (setq-local mise--directory directory))
+            (when-let* ((environment (gethash directory environments)))
+              (mise--apply session buffer environment)))))
+      (if (zerop (hash-table-count in-use))
+          (mise--session-stop session)
+        (maphash (lambda (directory _)
+                   (unless (gethash directory in-use)
+                     (remhash directory environments)))
+                 environments)
+        (mise--sync-watches session)
+        (maphash (lambda (directory _)
+                   (let ((environment (gethash directory environments)))
+                     (when (or (null environment)
+                               (mise-environment-stale-p
+                                environment
+                                (mise--stamp (mise-environment-watched environment))))
+                       (mise--refresh session directory))))
+                 in-use)))))
+
+
+;;; Commands
+
+(defun mise-refresh ()
+  "Re-resolve the mise environment of every `mise-mode' buffer."
+  (interactive)
+  (when-let* ((session mise--session))
+    (dolist (directory (delete-dups
+                        (delq nil (mapcar (lambda (buffer)
+                                            (buffer-local-value 'mise--directory buffer))
+                                          (mise--managed-buffers)))))
+      (mise--refresh session directory))))
+
+(defun mise-trust (directory)
+  "Trust the mise config of DIRECTORY and refresh its buffers."
+  (interactive (list (or mise--directory default-directory)))
+  (condition-case condition
+      (mise-cli-trust mise-executable (expand-file-name directory))
+    (mise-command-error
+     (user-error "Mise could not trust %s: %s" directory
+                 (string-trim (nth 3 condition)))))
+  (mise-refresh))
+
+
+;;; Propagation to temp buffers
 
 (defun mise-propagate-env (orig &rest args)
-  "Advice function to wrap a command ORIG and make it use our local env.
-This can be used to force compliance where ORIG starts processes
-in a temp buffer.  ARGS is as for ORIG."
+  "Call ORIG with ARGS so temp buffers inherit the buffer's mise environment."
   (if mise-mode
       (inheritenv (apply orig args))
     (apply orig args)))
 
-(dolist (cmd mise-auto-propagate-commands)
-  (advice-add cmd :around #'mise-propagate-env))
 
-
-;;; Commands
+;;; Modes
 
-(defun mise-update-buffer (buffer)
-  "Update mise environment of BUFFER."
-  (interactive
-   (list (completing-read
-          "Mise update buffer: "
-          (mapcar #'buffer-name (mise--managed-buffers)))))
-  (mise--update buffer))
+(defun mise-default-exclude ()
+  "Return non-nil when `global-mise-mode' should leave the buffer alone."
+  (or (memq major-mode mise-exclude-modes)
+      (seq-some (lambda (regexp) (string-match-p regexp (buffer-name)))
+                mise-exclude-regexps)))
 
-(defun mise-update-dir (&optional all)
-  "Update mise environment of buffers relevant to selected directory.
-If optional argument ALL is non-nil, update all mise-managed buffers."
-  (interactive "P")
-  (when all (clrhash mise--cache))
-  (let ((buffers (or (and all (mise--managed-buffers))
-                     (let ((dir (completing-read
-                                 "Mise update dir: "
-                                 (mapcar (lambda (k)
-                                           (substring k 0 (- (length k) 33)))
-                                         (hash-table-keys mise--cache)))))
-                       (seq-filter (lambda (b)
-                                     (with-current-buffer b
-                                       (string= (mise--detect-dir) dir)))
-                                   (mise--managed-buffers))))))
-    (mapc #'mise--update buffers)))
+(defun mise--enable ()
+  "Enable `mise-mode' behavior in the current buffer."
+  (let ((buffer (current-buffer)))
+    (if-let* ((directory (mise--buffer-directory buffer)))
+        (progn
+          (setq-local mise--base (cons process-environment exec-path))
+          (when (and mise-update-on-eshell-directory-change
+                     (derived-mode-p 'eshell-mode))
+            (add-hook 'eshell-directory-change-hook #'mise--schedule-check nil t))
+          (mise--attach (mise--session-start) buffer directory))
+      (setq mise-mode nil))))
 
-
-;;; Minor mode
+(defun mise--disable ()
+  "Disable `mise-mode' behavior in the current buffer."
+  (remove-hook 'eshell-directory-change-hook #'mise--schedule-check t)
+  (mise--restore (current-buffer))
+  (mise--schedule-check))
 
 ;;;###autoload
 (define-minor-mode mise-mode
-  "A local minor mode in which env vars are set by mise."
-  :group 'mise
-  :init-value nil
+  "Give the buffer the environment mise exports for its directory."
   :lighter mise-lighter
   (if mise-mode
-      (progn
-        (mise--update)
-        (when (and (derived-mode-p 'eshell-mode)
-                   mise-update-on-eshell-directory-change)
-          (add-hook 'eshell-directory-change-hook #'mise--update nil t)))
-    (mise--clear)
-    (remove-hook 'eshell-directory-change-hook #'mise--update t)))
+      (mise--enable)
+    (mise--disable)))
 
-(defun mise-turn-on-if-enable ()
-  "Turn `mise-mode' on if applicable for current buffer."
+(defun mise--turn-on ()
+  "Enable `mise-mode' unless the buffer is excluded."
   (unless (or (minibufferp)
-              (file-remote-p default-directory)
-              (funcall mise-exclude-predicate))
-    (and (mise--ensure) (mise-mode))))
+              (funcall mise-exclude-predicate)
+              (not (executable-find mise-executable)))
+    (mise-mode)))
 
 ;;;###autoload
-(define-globalized-minor-mode global-mise-mode
-  mise-mode
-  mise-turn-on-if-enable
-  :init-value nil
+(define-globalized-minor-mode global-mise-mode mise-mode mise--turn-on
   :group 'mise)
 
 (provide 'mise)
+
 ;;; mise.el ends here
